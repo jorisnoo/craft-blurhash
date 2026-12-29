@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.6] - 2026-12-29
+
+### Fixed
+
+- Renaming or moving an image while its placeholder is being generated no longer keeps the old placeholder. It is generated once more for the current file.
+- Saving an image while its placeholder is being stored no longer risks a deadlock on MySQL.
+
 ## [1.0.5] - 2026-12-29
 
 ### Fixed
