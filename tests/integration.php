@@ -160,8 +160,7 @@ $plugin->getSettings()->computeOnDemand = true;
 check($service->getBlurhash($asset) === null && !$service->getHasTransparency($asset), 'Cold template lookup computed inline.');
 check((new BlurhashService())->getBlurhash($asset) === null && $jobCount() === 1, 'Separate template lookups duplicated work.');
 $readme = file_get_contents(dirname(__DIR__).'/README.md');
-check(preg_match('/### Example: Lazy-loaded.*?`{3}twig
-(.*?)`{3}/s', $readme, $example) === 1, 'Missing lazy-load example.');
+check(preg_match('/### Example: Lazy-loaded.*?```twig\R(.*?)```/s', $readme, $example) === 1, 'Missing lazy-load example.');
 $renderExample = static fn(Asset $asset) => $app->getView()->renderString($example[1], ['asset' => $asset]);
 $html = $renderExample($asset);
 check(str_contains($html, 'background-color: #a8a8a8;') && !str_contains($html, 'background-image:'), 'Missing fallback color.');
@@ -215,6 +214,51 @@ check(str_contains($renderExample($asset), 'background-color: #a8a8a8;') && $que
 $app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
 drain();
 check($service->getBlurhash($asset) === $replacement->blurhash, 'Returning to PNG did not regenerate the placeholder.');
+
+if (extension_loaded('imagick')) {
+    $replaceGif = static function (Imagick $image) use ($base, $app, $asset, $service): array {
+        $file = tempnam($base, 'gif');
+        $image->writeImages($file, true);
+        $app->getAssets()->replaceAssetFile($asset, $file, 'image.gif');
+        drain();
+        $hash = $service->getBlurhash($asset);
+        check($hash !== null && $asset->mimeType === 'image/gif', 'GIF did not generate a placeholder.');
+        return [$hash, $service->averageColor($hash), $service->getHasTransparency($asset)];
+    };
+
+    foreach (['blue', 'gradient', 'transparent'] as $scene) {
+        $gif = new Imagick();
+        if ($scene === 'gradient') {
+            $gif->newPseudoImage(400, 300, 'gradient:orange-green');
+        } else {
+            $gif->newImage(200, 150, $scene === 'blue' ? '#1e78dc' : 'transparent');
+            $square = new ImagickDraw();
+            $square->setFillColor('white');
+            $square->rectangle(5, 5, 25, 25);
+            $gif->drawImage($square);
+        }
+        $gif->setImageFormat('gif');
+        $still = $replaceGif($gif);
+        check($still[2] === ($scene === 'transparent' && $app->getImages()->getIsImagick()), "Unexpected still transparency for $scene.");
+        foreach (['full', 'fragment', 'transparent fragment'] as $kind) {
+            $animation = clone $gif;
+            if ($kind === 'full') {
+                $animation->addImage($gif);
+            } else {
+                $animation->newImage(51, 21, $kind === 'fragment' ? 'white' : 'transparent', 'gif');
+                $animation->setImagePage($gif->getImageWidth(), $gif->getImageHeight(), 5, 5);
+                $dot = new ImagickDraw();
+                $dot->setFillColor('red');
+                $dot->point(40, 10);
+                $animation->drawImage($dot);
+            }
+            $actual = $replaceGif($animation);
+            check($actual === $still, "$scene $kind differs from the first frame: ".json_encode([$still, $actual]));
+        }
+    }
+    $app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
+    drain();
+}
 
 // The fixture doesn't run a console route for this stage, so flush the
 // filesystem configuration as Craft would at the end of the request.

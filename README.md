@@ -109,6 +109,8 @@ php craft blurhash/generate 123
 
 JPEG, PNG, WebP, GIF, AVIF and BMP require GD with the applicable codecs. TIFF also requires the Imagick extension with TIFF support. Transparency detection for PNG, WebP and GIF requires Craft’s Imagick image driver; the GD driver reports `false`. The plugin uses GD to encode PNG data URIs even when Imagick is available.
 
+Animated GIFs use the first frame for the placeholder and transparency check. Run Regenerate All in Utilities → Blurhash to refresh existing placeholders.
+
 ## License
 
 [MIT](LICENSE.md)

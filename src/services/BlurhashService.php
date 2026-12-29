@@ -465,6 +465,10 @@ class BlurhashService extends Component
             $imagick = new \Imagick();
             $imagick->setOption('jpeg:size', (self::SAMPLE_SIZE * 2).'x'.(self::SAMPLE_SIZE * 2));
             $imagick->readImage($localPath);
+            // Later GIF frames may store only changed pixels.
+            if ($imagick->getImageFormat() === 'GIF') {
+                $imagick->setFirstIterator();
+            }
             $imagick->thumbnailImage(self::SAMPLE_SIZE, self::SAMPLE_SIZE, true);
             $imagick->setImageFormat('png');
             $blob = $imagick->getImageBlob();
@@ -495,7 +499,12 @@ class BlurhashService extends Component
         }
 
         try {
-            return Craft::$app->getImages()->loadImage($localPath, true)->getIsTransparent() ?? false;
+            $images = Craft::$app->getImages();
+            $image = $images->loadImage($localPath, true);
+            if ($asset->mimeType === 'image/gif' && $images->getIsImagick() && $image instanceof \craft\image\Raster) {
+                $image->getImagineImage()->getImagick()->setFirstIterator();
+            }
+            return $image->getIsTransparent();
         } catch (\Throwable $e) {
             Craft::error("Failed to detect transparency: {$e->getMessage()}", __METHOD__);
 
