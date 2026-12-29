@@ -74,6 +74,11 @@ if ($mode === 'generate') {
     exit((new GenerateController('generate', $plugin))->actionIndex());
 }
 
+if ($mode === 'compute') {
+    $service->computeAndStore($app->getAssets()->getAssetById((int)$argv[2]));
+    exit(0);
+}
+
 if ($mode === 'utility') {
     $controller = new BlurhashController('blurhash', $plugin);
     try {
@@ -222,6 +227,57 @@ $app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
 drain();
 check($service->getBlurhash($asset) === $replacement->blurhash, 'Returning to PNG did not regenerate the placeholder.');
 
+// A rename keeps the modification time, so nothing else would refresh a wrong
+// placeholder if the worker gave up on the old filename.
+$renameAsset = static function (string $filename) use ($app, $asset): void {
+    $renamed = $app->getAssets()->getAssetById($asset->id);
+    $renamed->newFilename = $filename;
+    check($app->getElements()->saveElement($renamed), json_encode($renamed->getErrors()));
+};
+foreach (['before' => 'early.png', 'after' => 'late.png'] as $moment => $filename) {
+    $reading = $app->getAssets()->getAssetById($asset->id);
+    BlurhashRecord::updateAll([
+        'blurhash' => '000000', 'hasTransparency' => true,
+        'sourceDateModified' => Db::prepareDateForDb($reading->dateModified),
+    ], ['assetId' => $asset->id]);
+    $reading->attachBehavior('rename', new class(static fn() => $renameAsset($filename), $moment === 'after') extends yii\base\Behavior {
+        public function __construct(private Closure $rename, private bool $read)
+        {
+            parent::__construct();
+        }
+
+        public function getBunnyStreamThumbnailBlurhash(): ?string
+        {
+            ($this->rename)();
+            return $this->read ? '111111' : null;
+        }
+    });
+    $stored = $service->computeAndStore($reading, true);
+    check($stored->blurhash === $replacement->blurhash && !$stored->hasTransparency, "Rename $moment reading kept the wrong placeholder: $stored->blurhash");
+    check($queue->getTotalJobs() === 0 && BlurhashRecord::findOne(['assetId' => $asset->id])->blurhash === $replacement->blurhash, "Rename $moment reading was not saved.");
+}
+
+// The fixture doesn't run a console route for this stage, so flush the
+// filesystem configuration as Craft would at the end of the request.
+$app->getProjectConfig()->flush();
+
+// Craft saves the element before the asset. A worker storing the first
+// placeholder in between must wait for both instead of deadlocking.
+BlurhashRecord::deleteAll(['assetId' => $asset->id]);
+$db = $app->getDb();
+$save = $db->beginTransaction();
+$db->createCommand()->update('{{%elements}}', ['dateUpdated' => '2002-01-01 00:00:00'], ['id' => $asset->id])->execute();
+$worker = proc_open([PHP_BINARY, __FILE__, 'compute', (string)$asset->id], [1 => STDOUT, 2 => STDERR], $pipes);
+$waiting = static fn() => (int)$db->createCommand("SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'")->queryScalar() === 1;
+for ($i = 0; !$waiting(); ++$i) {
+    check($i < 300 && proc_get_status($worker)['running'], 'The worker did not wait for the element.');
+    usleep(100_000);
+}
+$db->createCommand()->update('{{%assets}}', ['size' => 1], ['id' => $asset->id])->execute();
+$save->commit();
+check(proc_close($worker) === 0, 'The worker failed while Craft saved the asset.');
+check(BlurhashRecord::findOne(['assetId' => $asset->id])?->blurhash === $replacement->blurhash, 'The first placeholder was not stored.');
+
 if (extension_loaded('imagick')) {
     $replaceGif = static function (Imagick $image) use ($base, $app, $asset, $service): array {
         $file = tempnam($base, 'gif');
@@ -267,7 +323,4 @@ if (extension_loaded('imagick')) {
     drain();
 }
 
-// The fixture doesn't run a console route for this stage, so flush the
-// filesystem configuration as Craft would at the end of the request.
-$app->getProjectConfig()->flush();
 echo "Asset lifecycle, queue, migration and reporting checks passed.\n";

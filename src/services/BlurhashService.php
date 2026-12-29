@@ -35,6 +35,22 @@ class BlurhashService extends Component
 
     public function computeAndStore(Asset $asset, bool $force = false): BlurhashRecord
     {
+        $record = $this->compute($asset, $force);
+        if ($record === null) {
+            // The file was renamed, moved or replaced in the meantime. Try once
+            // more: a rename alone does not queue another job.
+            $current = Craft::$app->getAssets()->getAssetById($asset->id, $asset->siteId);
+            if ($current !== null && Plugin::getInstance()->isProcessable($current)) {
+                $record = $this->compute($current, $force);
+            }
+        }
+
+        return $record ?? $this->getRecordById($asset->id) ?? new BlurhashRecord(['assetId' => $asset->id]);
+    }
+
+    /** @return BlurhashRecord|null Null if the asset's file is no longer the one that was read. */
+    private function compute(Asset $asset, bool $force): ?BlurhashRecord
+    {
         $existing = BlurhashRecord::findOne(['assetId' => $asset->id]);
 
         if (!$force && $existing !== null && $this->isCurrent($existing, $asset)) {
@@ -77,6 +93,9 @@ class BlurhashService extends Component
         }
 
         if ($record->blurhash === null && $existing !== null && $this->validHash($existing->getOldAttribute('blurhash'))) {
+            if ($this->fileChanged($asset)) {
+                return null;
+            }
             // A failed refresh must not evict a usable placeholder.
             $existing->setAttributes($existing->getOldAttributes(), false);
             return $existing;
@@ -91,18 +110,28 @@ class BlurhashService extends Component
         $this->lastAssetId = null;
     }
 
-    private function store(BlurhashRecord $record, Asset $asset): BlurhashRecord
+    private function fileChanged(Asset $asset): bool
+    {
+        $current = (new Query())->select(['filename', 'folderId'])->from(Table::ASSETS)->where(['id' => $asset->id])->one();
+
+        return $current === null || $current['filename'] !== $asset->filename || (int)$current['folderId'] !== (int)$asset->folderId;
+    }
+
+    /** @return BlurhashRecord|null Null if the asset has another filename by now or is gone. */
+    private function store(BlurhashRecord $record, Asset $asset): ?BlurhashRecord
     {
         $this->lastAssetId = null;
         return Craft::$app->getDb()->transaction(function () use ($record, $asset) {
             // Serialize only the write with Craft's file replacement. A worker
             // may have spent a minute downloading a file that is now gone.
-            $filename = Craft::$app->getDb()->createCommand(
-                'SELECT [[filename]] FROM {{%assets}} WHERE [[id]] = :id FOR UPDATE',
+            // Craft saves the element first, and storing the row locks it too,
+            // so lock in the same order to avoid a deadlock.
+            $lock = static fn(string $column, string $table) => Craft::$app->getDb()->createCommand(
+                "SELECT [[$column]] FROM $table WHERE [[id]] = :id FOR UPDATE",
                 [':id' => $asset->id],
             )->queryScalar();
-            if ($filename !== $asset->filename) {
-                return $this->getRecordById($asset->id) ?? new BlurhashRecord(['assetId' => $asset->id]);
+            if (!$lock('id', Table::ELEMENTS) || $lock('filename', Table::ASSETS) !== $asset->filename) {
+                return null;
             }
 
             $values = $record->getAttributes(['blurhash', 'hasTransparency', 'sourceDateModified']);
