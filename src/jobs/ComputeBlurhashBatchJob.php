@@ -17,6 +17,21 @@ class ComputeBlurhashBatchJob extends BaseJob
     {
         $total = count($this->assetIds);
 
+        // Forced work cannot skip finished images on retry. Give each image
+        // its own timeout, including when retrying a previously queued batch.
+        if ($this->force && $total > 1) {
+            foreach ($this->assetIds as $assetId) {
+                if (!$queue->push(new self([
+                    'assetIds' => [$assetId],
+                    'siteId' => $this->siteId,
+                    'force' => true,
+                ]))) {
+                    throw new \RuntimeException('Queue refused the blurhash refresh.');
+                }
+            }
+            return;
+        }
+
         foreach ($this->assetIds as $i => $assetId) {
             $this->setProgress($queue, $i / $total);
 
@@ -34,6 +49,8 @@ class ComputeBlurhashBatchJob extends BaseJob
     {
         $count = count($this->assetIds);
 
-        return "Computing blurhash for {$count} assets";
+        return $count === 1
+            ? "Computing blurhash for asset #{$this->assetIds[0]}"
+            : "Computing blurhash for {$count} assets";
     }
 }

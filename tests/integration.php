@@ -9,6 +9,7 @@ use craft\helpers\Db;
 use craft\models\Volume;
 use Noo\CraftBlurhash\console\controllers\GenerateController;
 use Noo\CraftBlurhash\controllers\BlurhashController;
+use Noo\CraftBlurhash\jobs\ComputeBlurhashBatchJob;
 use Noo\CraftBlurhash\jobs\ComputeBlurhashJob;
 use Noo\CraftBlurhash\migrations\Install;
 use Noo\CraftBlurhash\migrations\m261119_000000_normalize_source_time;
@@ -97,6 +98,23 @@ if ($mode === 'utility') {
     check(count($jobs) === 1, 'Dispatcher did not schedule one batch: '.json_encode($jobs));
     $batch = $queue->getJobDetails($jobs[0]['id'])['job'];
     check($batch->force && (int)$batch->assetIds[0] === (int)$before->assetId, 'Force and asset ID did not reach the batch.');
+    drain();
+    check(BlurhashRecord::findOne($before->id)->blurhash === $before->blurhash, 'Regenerate All skipped the current asset.');
+    BlurhashRecord::updateAll(['blurhash' => '000000'], ['id' => $before->id]);
+
+    // Retry an old 50-image batch with deleted assets ahead of the live one.
+    $ids = [...range(10001, 10049), (int)$before->assetId];
+    $queue->push(new ComputeBlurhashBatchJob(['assetIds' => $ids, 'siteId' => $batch->siteId, 'force' => true]));
+    $queue->executeJob();
+    $scheduled = [];
+    foreach ($queue->getJobInfo() as $info) {
+        $job = $queue->getJobDetails($info['id'])['job'];
+        check($job->force && $job->siteId === $batch->siteId && count($job->assetIds) === 1, 'Forced refresh shared a worker timeout.');
+        $scheduled[] = $job->assetIds[0];
+    }
+    sort($scheduled);
+    sort($ids);
+    check($scheduled === $ids, 'Forced refresh lost or duplicated an asset.');
     drain();
     $refreshed = BlurhashRecord::findOne($before->id);
     check($refreshed->blurhash === $before->blurhash, "Forced refresh: expected $before->blurhash; got $refreshed->blurhash");
