@@ -20,3 +20,10 @@ test-coverage:
 
 # Run all checks
 check: test
+
+# Run the checks GitHub runs, with the installed dependencies
+verify:
+    composer --no-plugins validate --strict --no-check-publish
+    composer audit
+    vendor/bin/pest
+    bash scripts/test-integration.sh
