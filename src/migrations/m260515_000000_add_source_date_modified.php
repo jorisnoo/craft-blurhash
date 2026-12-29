@@ -14,11 +14,11 @@ class m260515_000000_add_source_date_modified extends Migration
             $this->addColumn($table, 'sourceDateModified', $this->dateTime()->null()->after('hasTransparency'));
         }
 
-        // Backfill so existing rows are treated as up-to-date and don't trigger
-        // a regen storm on the next re-index.
+        // Preserve when the placeholder was computed. The UTC migration compares
+        // that timestamp with the asset to detect replacements made on 1.0.0.
         $this->update($table, [
             'sourceDateModified' => new \yii\db\Expression('[[dateUpdated]]'),
-        ], ['sourceDateModified' => null]);
+        ], ['sourceDateModified' => null], [], false);
 
         return true;
     }

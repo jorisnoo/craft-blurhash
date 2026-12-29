@@ -20,6 +20,16 @@ After installing, run the console command to generate blurhashes for existing as
 php craft blurhash/generate
 ```
 
+### Upgrading from 1.0.0
+
+If you replaced images on 1.0.0 and already ran the upgrade, some placeholders may still show the previous image. Run this once after updating:
+
+```bash
+php craft blurhash/generate --force
+```
+
+This refreshes all supported assets, including ones marked as current. On a large site, allow time for Craft to read and process each file. To refresh one known replacement, run `php craft blurhash/generate 123 --force` with its asset ID.
+
 ## How it works
 
 Blurhash encoding and transparency detection are expensive operations that require downloading and processing each image. This plugin stores the results in a dedicated database table so they only need to be computed once per asset.

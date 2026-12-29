@@ -11,6 +11,7 @@ use Noo\CraftBlurhash\console\controllers\GenerateController;
 use Noo\CraftBlurhash\controllers\BlurhashController;
 use Noo\CraftBlurhash\jobs\ComputeBlurhashJob;
 use Noo\CraftBlurhash\migrations\Install;
+use Noo\CraftBlurhash\migrations\m260515_000000_add_source_date_modified;
 use Noo\CraftBlurhash\migrations\m261119_000000_normalize_source_time;
 use Noo\CraftBlurhash\models\BlurhashRecord;
 use Noo\CraftBlurhash\Plugin;
@@ -151,6 +152,12 @@ BlurhashRecord::updateAll(['sourceDateModified' => '2001-01-01 00:00:00'], ['id'
 check($service->needsCompute($asset), 'Older source time incorrectly skipped.');
 (new m261119_000000_normalize_source_time())->safeUp();
 check(!$service->needsCompute($asset), 'UTC migration did not fix a legacy row.');
+// Simulate a placeholder computed on 1.0.0 before its image was replaced.
+BlurhashRecord::updateAll(['sourceDateModified' => null, 'dateUpdated' => '2001-01-01 00:00:00'], ['id' => $row->id]);
+(new m260515_000000_add_source_date_modified())->safeUp();
+(new m261119_000000_normalize_source_time())->safeUp();
+check($service->needsCompute($asset), 'Upgrading marked a stale 1.0.0 placeholder as current.');
+check(BlurhashRecord::findOne($row->id)->blurhash === $original, 'Upgrade discarded the placeholder before regeneration.');
 $app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
 check(BlurhashRecord::findOne($row->id)->blurhash === $original, 'Replacement discarded placeholder before worker.');
 drain();
