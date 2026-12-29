@@ -141,10 +141,20 @@ check($service->getBlurhash($asset) === null && $jobCount() === 0, 'Disabled on-
 $plugin->getSettings()->computeOnDemand = true;
 check($service->getBlurhash($asset) === null && !$service->getHasTransparency($asset), 'Cold template lookup computed inline.');
 check((new BlurhashService())->getBlurhash($asset) === null && $jobCount() === 1, 'Separate template lookups duplicated work.');
+$readme = file_get_contents(dirname(__DIR__).'/README.md');
+check(preg_match('/### Example: Lazy-loaded.*?`{3}twig
+(.*?)`{3}/s', $readme, $example) === 1, 'Missing lazy-load example.');
+$renderExample = static fn(Asset $asset) => $app->getView()->renderString($example[1], ['asset' => $asset]);
+$html = $renderExample($asset);
+check(str_contains($html, 'background-color: #a8a8a8;') && !str_contains($html, 'background-image:'), 'Missing fallback color.');
 drain();
 $row = BlurhashRecord::findOne(['assetId' => $asset->id]);
 check($row !== null && $row->blurhash !== null && !$service->needsCompute($asset), 'First job did not persist a current hash.');
 $original = $row->blurhash;
+$html = $renderExample($asset);
+check(str_contains($html, 'background-color: '.$service->averageColor($original).';')
+    && str_contains($html, 'background-image: url(data:image/png;base64,')
+    && str_contains($html, 'loading="lazy"'), 'Missing lazy-loaded placeholder.');
 $asset->dateModified->setTimezone(new DateTimeZone('Europe/Zurich'));
 check(!$service->needsCompute($asset), 'Timezone alone made a record stale.');
 BlurhashRecord::updateAll(['sourceDateModified' => '2001-01-01 00:00:00'], ['id' => $row->id]);

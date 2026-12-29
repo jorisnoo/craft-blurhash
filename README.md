@@ -83,7 +83,7 @@ Running `craft clear-caches/all` during deployment would evict all cached blurha
 
 ```twig
 {% set hash = asset|blurhash %}
-{% set bgColor = (hash ? averageColor(hash) : null) ?? '#a8a8a8' %}
+{% set bgColor = hash ? averageColor(hash) : '#a8a8a8' %}
 
 <div
   style="background-color: {{ bgColor }};{% if hash %} background-image: url({{ blurhashToUri(hash) }}); background-size: cover;{% endif %}"
