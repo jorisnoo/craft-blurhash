@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.5] - 2026-12-29
+
+### Fixed
+
+- Replacing an image with an unsupported file clears the previous image's placeholder and transparency flag. A job that finishes late no longer stores a result for the previous file.
+- Regenerate All gives each image its own queue job, so one slow image cannot hold up the rest of a batch.
+- Animated GIFs use the first frame for both the placeholder and the transparency check. Run Regenerate All in Utilities → Blurhash to refresh existing placeholders.
+- Upgrading from 1.0.0 now recognizes placeholders of images that were replaced on that version. If you already upgraded, run `php craft blurhash/generate --force` once.
+
 ## [1.0.4] - 2026-11-20
 
 ### Fixed
