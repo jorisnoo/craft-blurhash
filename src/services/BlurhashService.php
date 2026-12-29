@@ -49,7 +49,7 @@ class BlurhashService extends Component
             $record->blurhash = $prebuilt;
             $record->hasTransparency = false;
 
-            return $this->store($record);
+            return $this->store($record, $asset);
         }
 
         $tempPath = null;
@@ -82,16 +82,33 @@ class BlurhashService extends Component
             return $existing;
         }
 
-        return $this->store($record);
+        return $this->store($record, $asset);
     }
 
-    private function store(BlurhashRecord $record): BlurhashRecord
+    public function clearForAsset(Asset $asset): void
     {
-        $values = $record->getAttributes(['blurhash', 'hasTransparency', 'sourceDateModified']);
-        Db::upsert(BlurhashRecord::tableName(), ['assetId' => $record->assetId] + $values, $values);
+        BlurhashRecord::deleteAll(['assetId' => $asset->id]);
         $this->lastAssetId = null;
+    }
 
-        return $this->getRecordById((int)$record->assetId);
+    private function store(BlurhashRecord $record, Asset $asset): BlurhashRecord
+    {
+        $this->lastAssetId = null;
+        return Craft::$app->getDb()->transaction(function () use ($record, $asset) {
+            // Serialize only the write with Craft's file replacement. A worker
+            // may have spent a minute downloading a file that is now gone.
+            $filename = Craft::$app->getDb()->createCommand(
+                'SELECT [[filename]] FROM {{%assets}} WHERE [[id]] = :id FOR UPDATE',
+                [':id' => $asset->id],
+            )->queryScalar();
+            if ($filename !== $asset->filename) {
+                return $this->getRecordById($asset->id) ?? new BlurhashRecord(['assetId' => $asset->id]);
+            }
+
+            $values = $record->getAttributes(['blurhash', 'hasTransparency', 'sourceDateModified']);
+            Db::upsert(BlurhashRecord::tableName(), ['assetId' => $record->assetId] + $values, $values);
+            return $this->getRecordById($asset->id);
+        });
     }
 
     private function fetchBunnyStreamBlurhash(Asset $asset): ?string
@@ -318,13 +335,13 @@ class BlurhashService extends Component
 
     private function resolve(Asset $asset): ?BlurhashRecord
     {
-        if (!$asset->id) {
+        if (!$asset->id || !Plugin::getInstance()->isProcessable($asset)) {
             return null;
         }
         $record = $this->getRecordById($asset->id);
 
         if (($record === null || ($record->blurhash !== null && !$this->isCurrent($record, $asset)))
-            && $this->shouldComputeOnDemand($asset)) {
+            && Plugin::getInstance()->getSettings()->computeOnDemand) {
             try {
                 $this->queueCompute($asset);
             } catch (\Throwable $e) {
@@ -333,12 +350,6 @@ class BlurhashService extends Component
         }
 
         return $record;
-    }
-
-    private function shouldComputeOnDemand(Asset $asset): bool
-    {
-        return Plugin::getInstance()->getSettings()->computeOnDemand
-            && Plugin::getInstance()->isProcessable($asset);
     }
 
     public function queueCompute(Asset $asset, bool $force = false): void
@@ -454,6 +465,10 @@ class BlurhashService extends Component
             $imagick = new \Imagick();
             $imagick->setOption('jpeg:size', (self::SAMPLE_SIZE * 2).'x'.(self::SAMPLE_SIZE * 2));
             $imagick->readImage($localPath);
+            // Later GIF frames may store only changed pixels.
+            if ($imagick->getImageFormat() === 'GIF') {
+                $imagick->setFirstIterator();
+            }
             $imagick->thumbnailImage(self::SAMPLE_SIZE, self::SAMPLE_SIZE, true);
             $imagick->setImageFormat('png');
             $blob = $imagick->getImageBlob();
@@ -484,7 +499,12 @@ class BlurhashService extends Component
         }
 
         try {
-            return Craft::$app->getImages()->loadImage($localPath, true)->getIsTransparent() ?? false;
+            $images = Craft::$app->getImages();
+            $image = $images->loadImage($localPath, true);
+            if ($asset->mimeType === 'image/gif' && $images->getIsImagick() && $image instanceof \craft\image\Raster) {
+                $image->getImagineImage()->getImagick()->setFirstIterator();
+            }
+            return $image->getIsTransparent();
         } catch (\Throwable $e) {
             Craft::error("Failed to detect transparency: {$e->getMessage()}", __METHOD__);
 

@@ -9,6 +9,7 @@ use craft\helpers\Db;
 use craft\models\Volume;
 use Noo\CraftBlurhash\console\controllers\GenerateController;
 use Noo\CraftBlurhash\controllers\BlurhashController;
+use Noo\CraftBlurhash\jobs\ComputeBlurhashBatchJob;
 use Noo\CraftBlurhash\jobs\ComputeBlurhashJob;
 use Noo\CraftBlurhash\migrations\Install;
 use Noo\CraftBlurhash\migrations\m261119_000000_normalize_source_time;
@@ -98,6 +99,23 @@ if ($mode === 'utility') {
     $batch = $queue->getJobDetails($jobs[0]['id'])['job'];
     check($batch->force && (int)$batch->assetIds[0] === (int)$before->assetId, 'Force and asset ID did not reach the batch.');
     drain();
+    check(BlurhashRecord::findOne($before->id)->blurhash === $before->blurhash, 'Regenerate All skipped the current asset.');
+    BlurhashRecord::updateAll(['blurhash' => '000000'], ['id' => $before->id]);
+
+    // Retry an old 50-image batch with deleted assets ahead of the live one.
+    $ids = [...range(10001, 10049), (int)$before->assetId];
+    $queue->push(new ComputeBlurhashBatchJob(['assetIds' => $ids, 'siteId' => $batch->siteId, 'force' => true]));
+    $queue->executeJob();
+    $scheduled = [];
+    foreach ($queue->getJobInfo() as $info) {
+        $job = $queue->getJobDetails($info['id'])['job'];
+        check($job->force && $job->siteId === $batch->siteId && count($job->assetIds) === 1, 'Forced refresh shared a worker timeout.');
+        $scheduled[] = $job->assetIds[0];
+    }
+    sort($scheduled);
+    sort($ids);
+    check($scheduled === $ids, 'Forced refresh lost or duplicated an asset.');
+    drain();
     $refreshed = BlurhashRecord::findOne($before->id);
     check($refreshed->blurhash === $before->blurhash, "Forced refresh: expected $before->blurhash; got $refreshed->blurhash");
     $controller->actionGenerateMissing();
@@ -141,10 +159,19 @@ check($service->getBlurhash($asset) === null && $jobCount() === 0, 'Disabled on-
 $plugin->getSettings()->computeOnDemand = true;
 check($service->getBlurhash($asset) === null && !$service->getHasTransparency($asset), 'Cold template lookup computed inline.');
 check((new BlurhashService())->getBlurhash($asset) === null && $jobCount() === 1, 'Separate template lookups duplicated work.');
+$readme = file_get_contents(dirname(__DIR__).'/README.md');
+check(preg_match('/### Example: Lazy-loaded.*?```twig\R(.*?)```/s', $readme, $example) === 1, 'Missing lazy-load example.');
+$renderExample = static fn(Asset $asset) => $app->getView()->renderString($example[1], ['asset' => $asset]);
+$html = $renderExample($asset);
+check(str_contains($html, 'background-color: #a8a8a8;') && !str_contains($html, 'background-image:'), 'Missing fallback color.');
 drain();
 $row = BlurhashRecord::findOne(['assetId' => $asset->id]);
 check($row !== null && $row->blurhash !== null && !$service->needsCompute($asset), 'First job did not persist a current hash.');
 $original = $row->blurhash;
+$html = $renderExample($asset);
+check(str_contains($html, 'background-color: '.$service->averageColor($original).';')
+    && str_contains($html, 'background-image: url(data:image/png;base64,')
+    && str_contains($html, 'loading="lazy"'), 'Missing lazy-loaded placeholder.');
 $asset->dateModified->setTimezone(new DateTimeZone('Europe/Zurich'));
 check(!$service->needsCompute($asset), 'Timezone alone made a record stale.');
 BlurhashRecord::updateAll(['sourceDateModified' => '2001-01-01 00:00:00'], ['id' => $row->id]);
@@ -160,6 +187,79 @@ BlurhashRecord::updateAll(['sourceDateModified' => '2001-01-01 00:00:00', 'blurh
 (new ComputeBlurhashJob(['assetId' => $asset->id]))->execute($queue);
 check(BlurhashRecord::findOne($row->id)->blurhash === $replacement->blurhash, 'A normal stale job skipped an existing hash.');
 check($service->getStats()['generated'] === 1, 'Processed image still reported missing.');
+
+$oldAsset = $app->getAssets()->getAssetById($asset->id);
+$svg = tempnam($base, 'logo');
+file_put_contents($svg, '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="10"><circle r="4"/></svg>');
+$app->getAssets()->replaceAssetFile($asset, $svg, 'image.svg');
+drain();
+$asset = $app->getAssets()->getAssetById($asset->id);
+check($asset->mimeType === 'image/svg+xml', 'SVG replacement failed.');
+check(BlurhashRecord::findOne(['assetId' => $asset->id]) === null, 'SVG kept the old PNG row.');
+// A worker that fetched the PNG before replacement can finish after the save.
+$oldAsset->attachBehavior('thumbnail', new class extends yii\base\Behavior {
+    public function getBunnyStreamThumbnailBlurhash(): string
+    {
+        return '000000';
+    }
+});
+$service->computeAndStore($oldAsset, true);
+check(BlurhashRecord::findOne(['assetId' => $asset->id]) === null, 'Late worker restored the PNG row.');
+// Also cover sites that already have stale records when upgrading.
+Db::insert(BlurhashRecord::tableName(), ['assetId' => $asset->id, 'blurhash' => $original, 'hasTransparency' => true]);
+(new ComputeBlurhashBatchJob(['assetIds' => [$asset->id], 'siteId' => $asset->siteId, 'force' => true]))->execute($queue);
+$reader = new BlurhashService();
+check($reader->getBlurhash($asset) === null && !$reader->getHasTransparency($asset), 'SVG exposed stored PNG data.');
+check(str_contains($renderExample($asset), 'background-color: #a8a8a8;') && $queue->getTotalJobs() === 0, 'SVG fallback queued work.');
+$app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
+drain();
+check($service->getBlurhash($asset) === $replacement->blurhash, 'Returning to PNG did not regenerate the placeholder.');
+
+if (extension_loaded('imagick')) {
+    $replaceGif = static function (Imagick $image) use ($base, $app, $asset, $service): array {
+        $file = tempnam($base, 'gif');
+        $image->writeImages($file, true);
+        $app->getAssets()->replaceAssetFile($asset, $file, 'image.gif');
+        drain();
+        $hash = $service->getBlurhash($asset);
+        check($hash !== null && $asset->mimeType === 'image/gif', 'GIF did not generate a placeholder.');
+        return [$hash, $service->averageColor($hash), $service->getHasTransparency($asset)];
+    };
+
+    foreach (['blue', 'gradient', 'transparent'] as $scene) {
+        $gif = new Imagick();
+        if ($scene === 'gradient') {
+            $gif->newPseudoImage(400, 300, 'gradient:orange-green');
+        } else {
+            $gif->newImage(200, 150, $scene === 'blue' ? '#1e78dc' : 'transparent');
+            $square = new ImagickDraw();
+            $square->setFillColor('white');
+            $square->rectangle(5, 5, 25, 25);
+            $gif->drawImage($square);
+        }
+        $gif->setImageFormat('gif');
+        $still = $replaceGif($gif);
+        check($still[2] === ($scene === 'transparent' && $app->getImages()->getIsImagick()), "Unexpected still transparency for $scene.");
+        foreach (['full', 'fragment', 'transparent fragment'] as $kind) {
+            $animation = clone $gif;
+            if ($kind === 'full') {
+                $animation->addImage($gif);
+            } else {
+                $animation->newImage(51, 21, $kind === 'fragment' ? 'white' : 'transparent', 'gif');
+                $animation->setImagePage($gif->getImageWidth(), $gif->getImageHeight(), 5, 5);
+                $dot = new ImagickDraw();
+                $dot->setFillColor('red');
+                $dot->point(40, 10);
+                $animation->drawImage($dot);
+            }
+            $actual = $replaceGif($animation);
+            check($actual === $still, "$scene $kind differs from the first frame: ".json_encode([$still, $actual]));
+        }
+    }
+    $app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
+    drain();
+}
+
 // The fixture doesn't run a console route for this stage, so flush the
 // filesystem configuration as Craft would at the end of the request.
 $app->getProjectConfig()->flush();
