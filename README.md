@@ -93,7 +93,7 @@ Running `craft clear-caches/all` during deployment would evict all cached blurha
 
 ```twig
 {% set hash = asset|blurhash %}
-{% set bgColor = (hash ? averageColor(hash) : null) ?? '#a8a8a8' %}
+{% set bgColor = hash ? averageColor(hash) : '#a8a8a8' %}
 
 <div
   style="background-color: {{ bgColor }};{% if hash %} background-image: url({{ blurhashToUri(hash) }}); background-size: cover;{% endif %}"
@@ -118,6 +118,8 @@ php craft blurhash/generate 123
 ## Supported Formats
 
 JPEG, PNG, WebP, GIF, AVIF and BMP require GD with the applicable codecs. TIFF also requires the Imagick extension with TIFF support. Transparency detection for PNG, WebP and GIF requires Craft’s Imagick image driver; the GD driver reports `false`. The plugin uses GD to encode PNG data URIs even when Imagick is available.
+
+Animated GIFs use the first frame for the placeholder and transparency check. Run Regenerate All in Utilities → Blurhash to refresh existing placeholders.
 
 ## License
 
