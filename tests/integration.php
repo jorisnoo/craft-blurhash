@@ -188,6 +188,34 @@ BlurhashRecord::updateAll(['sourceDateModified' => '2001-01-01 00:00:00', 'blurh
 (new ComputeBlurhashJob(['assetId' => $asset->id]))->execute($queue);
 check(BlurhashRecord::findOne($row->id)->blurhash === $replacement->blurhash, 'A normal stale job skipped an existing hash.');
 check($service->getStats()['generated'] === 1, 'Processed image still reported missing.');
+
+$oldAsset = $app->getAssets()->getAssetById($asset->id);
+$svg = tempnam($base, 'logo');
+file_put_contents($svg, '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="10"><circle r="4"/></svg>');
+$app->getAssets()->replaceAssetFile($asset, $svg, 'image.svg');
+drain();
+$asset = $app->getAssets()->getAssetById($asset->id);
+check($asset->mimeType === 'image/svg+xml', 'SVG replacement failed.');
+check(BlurhashRecord::findOne(['assetId' => $asset->id]) === null, 'SVG kept the old PNG row.');
+// A worker that fetched the PNG before replacement can finish after the save.
+$oldAsset->attachBehavior('thumbnail', new class extends yii\base\Behavior {
+    public function getBunnyStreamThumbnailBlurhash(): string
+    {
+        return '000000';
+    }
+});
+$service->computeAndStore($oldAsset, true);
+check(BlurhashRecord::findOne(['assetId' => $asset->id]) === null, 'Late worker restored the PNG row.');
+// Also cover sites that already have stale records when upgrading.
+Db::insert(BlurhashRecord::tableName(), ['assetId' => $asset->id, 'blurhash' => $original, 'hasTransparency' => true]);
+(new ComputeBlurhashBatchJob(['assetIds' => [$asset->id], 'siteId' => $asset->siteId, 'force' => true]))->execute($queue);
+$reader = new BlurhashService();
+check($reader->getBlurhash($asset) === null && !$reader->getHasTransparency($asset), 'SVG exposed stored PNG data.');
+check(str_contains($renderExample($asset), 'background-color: #a8a8a8;') && $queue->getTotalJobs() === 0, 'SVG fallback queued work.');
+$app->getAssets()->replaceAssetFile($asset, imageFile(0xffaa33), 'image.png');
+drain();
+check($service->getBlurhash($asset) === $replacement->blurhash, 'Returning to PNG did not regenerate the placeholder.');
+
 // The fixture doesn't run a console route for this stage, so flush the
 // filesystem configuration as Craft would at the end of the request.
 $app->getProjectConfig()->flush();

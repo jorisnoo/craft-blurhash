@@ -62,11 +62,17 @@ class Plugin extends BasePlugin
                 /** @var Asset $asset */
                 $asset = $event->sender;
 
-                if ($asset->propagating || ! $this->isProcessable($asset)) {
+                if ($asset->propagating) {
                     return;
                 }
 
                 $force = $asset->getScenario() === Asset::SCENARIO_REPLACE;
+                if (!$this->isProcessable($asset)) {
+                    if ($force || $asset->kind === Asset::KIND_IMAGE) {
+                        $this->blurhash->clearForAsset($asset);
+                    }
+                    return;
+                }
                 if (!$force && ! $this->blurhash->needsCompute($asset)) {
                     return;
                 }
